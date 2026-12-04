@@ -1,55 +1,227 @@
-name: Build Flutter APK from ZIP
+# KRONOS BUILD — dipicu oleh bot (.build) lewat workflow_dispatch
+# Source dikirim bot sebagai source.zip di branch sementara build/<job_id>.
+# Hasil APK dikirim LANGSUNG ke DM user lewat Bot API (secret TG_BOT_TOKEN).
+name: KRONOS Build
 
 on:
   workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ID job dari bot"
+        required: true
+        type: string
+      mode:
+        description: "Jenis build"
+        required: true
+        default: release
+        type: choice
+        options: [release, debug]
+      chat_id:
+        description: "Telegram user ID penerima file"
+        required: true
+        type: string
+      source_name:
+        description: "Nama dasar file hasil"
+        required: false
+        default: app
+        type: string
+
+permissions:
+  contents: write # hapus branch sementara + GitHub Release untuk file > 50 MB
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MODE: ${{ inputs.mode }}
+      JOB_ID: ${{ inputs.job_id }}
+      CHAT_ID: ${{ inputs.chat_id }}
+      SRC_NAME: ${{ inputs.source_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Extract source ZIP
+      - name: Ekstrak source & deteksi project
+        id: detect
+        shell: bash
         run: |
-          mkdir -p /tmp/zip_raw
-          unzip source.zip -d /tmp/zip_raw
-          COUNT=$(ls /tmp/zip_raw | wc -l | tr -d ' ')
-          FIRST=$(ls /tmp/zip_raw | head -1)
-          if [ "$COUNT" = "1" ] && [ -d "/tmp/zip_raw/$FIRST" ]; then
-            mv "/tmp/zip_raw/$FIRST" /tmp/flutter_src
-          else
-            mv /tmp/zip_raw /tmp/flutter_src
-          fi
-          echo "=== Isi /tmp/flutter_src ==="
-          ls /tmp/flutter_src
+          test -f source.zip || { echo "::error::source.zip tidak ditemukan di branch"; exit 1; }
+          mkdir -p work
+          unzip -q source.zip -d work
+          rm -rf work/__MACOSX
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+          type=unknown
+          root=work
+          pub=$(find work -maxdepth 4 -name pubspec.yaml -not -path '*/node_modules/*' | head -n1 || true)
+          if [ -n "$pub" ] && grep -q "sdk: flutter" "$pub"; then
+            type=flutter
+            root=$(dirname "$pub")
+          else
+            gr=$(find work -maxdepth 4 \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) | head -n1 || true)
+            if [ -n "$gr" ]; then
+              type=gradle
+              root=$(dirname "$gr")
+            fi
+          fi
+          echo "type=$type" >> "$GITHUB_OUTPUT"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+          echo "Project: $type ($root)"
+          if [ "$type" = unknown ]; then
+            echo "::error::Project tidak dikenali (butuh pubspec.yaml Flutter atau gradlew / settings.gradle)"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Flutter SDK
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
+        if: steps.detect.outputs.type == 'flutter'
         with:
-          flutter-version: "3.x"
           channel: stable
           cache: true
 
-      - name: Install dependencies
-        run: cd /tmp/flutter_src && flutter pub get
+      - name: Build (Flutter)
+        if: steps.detect.outputs.type == 'flutter'
+        shell: bash
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          # source tanpa folder android/ (mis. hanya lib/) → buat scaffold android
+          if [ ! -d android ]; then
+            flutter create . --platforms=android --project-name "$(echo "$SRC_NAME" | tr -c 'a-zA-Z0-9\n' '_' | tr 'A-Z' 'a-z' | sed 's/^[0-9_]*//')app" 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+          fi
+          flutter pub get 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+          flutter build apk --"$MODE" 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
-      - name: Analyze
-        run: cd /tmp/flutter_src && flutter analyze --no-fatal-infos || true
+      - name: Build (Gradle)
+        if: steps.detect.outputs.type == 'gradle'
+        shell: bash
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          chmod +x gradlew 2>/dev/null || true
+          if [ -x ./gradlew ]; then G=./gradlew; else G=gradle; fi
+          if [ "$MODE" = release ]; then task=assembleRelease; else task=assembleDebug; fi
+          "$G" --no-daemon "$task" 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
-      - name: Build APK release
-        run: cd /tmp/flutter_src && flutter build apk --release
+      - name: Kumpulkan & tanda tangani APK
+        id: pack
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ROOT="${{ steps.detect.outputs.root }}"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          mkdir -p out
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-apk
-          path: /tmp/flutter_src/build/app/outputs/flutter-apk/app-release.apk
-          retention-days: 7
+          # keystore: pakai milik kamu kalau secret diisi, kalau tidak buat kunci sementara
+          signer=none
+          if [ "$MODE" = release ]; then
+            if [ -n "${KS_B64:-}" ]; then
+              echo "$KS_B64" | base64 -d > ks.jks
+              S_PASS="$KS_PASS"; S_ALIAS="$KS_ALIAS"; S_KEYPASS="${KEY_PASS:-$KS_PASS}"
+              signer=custom
+            else
+              keytool -genkeypair -keystore ks.jks -storepass android -keypass android \
+                -alias kronos -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=KRONOS Build" >/dev/null 2>&1
+              S_PASS=android; S_ALIAS=kronos; S_KEYPASS=android
+              signer=temp
+            fi
+          fi
+
+          mapfile -t apks < <(find "$ROOT" -type f -name '*.apk' -path '*/outputs/*' ! -path '*androidTest*' | grep -i "$MODE" | sort)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::APK $MODE tidak ditemukan setelah build" | tee -a build.log
+            exit 1
+          fi
+
+          n=0
+          for src in "${apks[@]}"; do
+            n=$((n+1))
+            dst="out/${SRC_NAME}-${MODE}.apk"
+            [ "${#apks[@]}" -gt 1 ] && dst="out/${SRC_NAME}-${MODE}-${n}.apk"
+
+            need=0
+            [ "$signer" = custom ] && need=1
+            if ! "$BT/apksigner" verify "$src" >/dev/null 2>&1; then need=1; fi
+
+            if [ "$need" = 1 ] && [ "$signer" != none ]; then
+              "$BT/zipalign" -p -f 4 "$src" aligned.apk
+              "$BT/apksigner" sign --ks ks.jks --ks-pass "pass:$S_PASS" --ks-key-alias "$S_ALIAS" \
+                --key-pass "pass:$S_KEYPASS" --out "$dst" aligned.apk
+              rm -f aligned.apk
+            else
+              cp "$src" "$dst"
+            fi
+          done
+
+          echo "signer=$signer" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Kirim file ke Telegram (lewat bot)
+        shell: bash
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          SIGNER: ${{ steps.pack.outputs.signer }}
+          PTYPE: ${{ steps.detect.outputs.type }}
+        run: |
+          test -n "$TG_BOT_TOKEN" || { echo "::error::Secret TG_BOT_TOKEN belum diisi"; exit 1; }
+          API="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+
+          case "$SIGNER" in
+            custom) sig="keystore milikmu" ;;
+            temp)   sig="kunci sementara (bukan untuk Play Store)" ;;
+            *)      sig="debug key" ;;
+          esac
+
+          for f in out/*.apk; do
+            size=$(stat -c%s "$f")
+            caption="✅ <b>Build ${MODE}</b> selesai (${PTYPE})
+          📦 $(basename "$f") — $((size/1024/1024)) MB
+          🔏 Signed: ${sig}"
+
+            if [ "$size" -le 50000000 ]; then
+              curl -sS --fail-with-body "$API/sendDocument" \
+                -F chat_id="$CHAT_ID" -F document=@"$f" \
+                -F parse_mode=HTML -F caption="$caption" >/dev/null
+            else
+              # > 50 MB tidak bisa lewat Bot API → GitHub Release + kirim link
+              tag="build-${JOB_ID}"
+              gh release create "$tag" "$f" --title "Build $JOB_ID ($MODE)" \
+                --notes "Dibuat oleh KRONOS Build" --prerelease
+              url=$(gh release view "$tag" --json url -q .url)
+              curl -sS --fail-with-body "$API/sendMessage" \
+                -d chat_id="$CHAT_ID" -d parse_mode=HTML \
+                --data-urlencode "text=${caption}
+          ⚠️ File di atas 50 MB, unduh di sini: ${url}" >/dev/null
+            fi
+          done
+
+      - name: Kirim log kalau gagal
+        if: failure()
+        shell: bash
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: |
+          test -n "$TG_BOT_TOKEN" || exit 0
+          API="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+          curl -sS "$API/sendMessage" -d chat_id="$CHAT_ID" \
+            --data-urlencode "text=❌ Build ${MODE} gagal. Detail: ${RUN_URL}" >/dev/null || true
+          if [ -s build.log ]; then
+            tail -n 3000 build.log > build-tail.log
+            curl -sS "$API/sendDocument" -F chat_id="$CHAT_ID" -F document=@build-tail.log \
+              -F caption="Log build (akhir)" >/dev/null || true
+          fi
+
+      - name: Hapus branch sementara
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: git push origin --delete "${GITHUB_REF_NAME}"
